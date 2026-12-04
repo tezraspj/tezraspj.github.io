@@ -23,6 +23,8 @@ window.APP_CONFIG = {
 
   STORAGE_KEYS: {
     cart: 'tezraspj_cart_v1',
-    theme: 'tezraspj_theme_v1'
+    theme: 'tezraspj_theme_v1',
+    favorites: 'tezraspj_favorites_v1',
+    orders: 'tezraspj_orders_v1'
   }
 };

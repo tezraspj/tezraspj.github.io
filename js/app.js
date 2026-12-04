@@ -15,6 +15,7 @@
   let appliedPromoCode = '';
   let activeCategory = 'Все';
   let activeRestCat = 'all';
+  let dishFilterCats = null;   // mobile dish-category filter (array of menu categories)
 
   // ---------- Persistence ----------
   function saveCart() {
@@ -92,6 +93,9 @@
       : restaurants.filter(r => r.category === activeRestCat);
 
     if (q) list = list.filter(r => (r.name + ' ' + r.description).toLowerCase().includes(q));
+    if (dishFilterCats && dishFilterCats.length) {
+      list = list.filter(r => r.menu && r.menu.some(i => dishFilterCats.indexOf(i.category) !== -1));
+    }
 
     if (!list.length) {
       grid.innerHTML = '<div class="empty"><span>🔍</span><p>Ничего не найдено</p><small>Попробуйте изменить запрос или фильтр</small></div>';
@@ -104,6 +108,8 @@
           <img src="${r.image}" alt="${r.name}" loading="lazy">
           <span class="rcard__index">${String(i + 1).padStart(2, '0')}</span>
           <span class="rcard__rating">★ ${r.rating}</span>
+          <button class="fav ${isFav('rest:' + r.id) ? 'on' : ''}" data-fav="rest:${r.id}"
+                  aria-label="В избранное"><img src="img/st-heart.svg" alt=""></button>
         </div>
         <div class="rcard__body">
           <h3>${r.name}</h3>
@@ -118,6 +124,8 @@
 
   function filterRestaurants(cat, btnElement) {
     document.querySelectorAll('.rest-cat-btn').forEach(b => b.classList.remove('active'));
+    document.querySelectorAll('.mcat').forEach(b => b.classList.remove('active'));
+    dishFilterCats = null;
     if (btnElement) btnElement.classList.add('active');
     renderRestaurants(cat);
   }
@@ -208,16 +216,17 @@
   }
 
   // ---------- Cart ----------
-  function addToCart(itemId) {
-    if (!currentRestaurant) return;
-    const item = currentRestaurant.menu.find(i => i.id === itemId);
+  function addToCart(itemId, restaurant) {
+    const rest = restaurant || currentRestaurant;
+    if (!rest || !rest.menu) return;
+    const item = rest.menu.find(i => i.id === itemId);
     if (!item) return;
 
     // One order = one restaurant. Mixing is not allowed.
-    if (cart.length && cartRestaurantId && cartRestaurantId !== currentRestaurant.id) {
+    if (cart.length && cartRestaurantId && cartRestaurantId !== rest.id) {
       const ok = window.confirm(
         'В корзине блюда из ресторана «' + cartRestaurantName + '».\n' +
-        'Добавить блюда из «' + currentRestaurant.name + '»? Корзина будет очищена.'
+        'Добавить блюда из «' + rest.name + '»? Корзина будет очищена.'
       );
       if (!ok) return;
       cart = [];
@@ -226,8 +235,8 @@
       qs('promoCodeInput').value = '';
     }
 
-    cartRestaurantId = currentRestaurant.id;
-    cartRestaurantName = currentRestaurant.name;
+    cartRestaurantId = rest.id;
+    cartRestaurantName = rest.name;
 
     const existing = cart.find(c => c.id === itemId);
     if (existing) existing.qty += 1;
@@ -289,6 +298,8 @@
     badge.classList.remove('bump');
     void badge.offsetWidth;
     badge.classList.add('bump');
+    const mBadge = qs('mCartBadge');
+    if (mBadge) mBadge.innerText = t.totalQty;
 
     qs('cartSubtotal').innerText = `${t.subtotal} ${CFG.CURRENCY}`;
     const feeEl = qs('cartDeliveryFee');
@@ -425,6 +436,11 @@
     if (AppAPI.enabled()) {
       try {
         const order = await AppAPI.createOrder(payload);
+        pushOrder({
+          id: order.id, total: t.total, qty: t.totalQty,
+          restaurant: cartRestaurantName, status: order.status,
+          date: new Date().toLocaleString('ru-RU')
+        });
         alert(`Заказ №${order.id} принят! Статус: ${order.status}.`);
         clearCart(true);
         ['clientName', 'clientPhone', 'clientAddress', 'clientComment'].forEach(id => { qs(id).value = ''; });
@@ -460,6 +476,12 @@
 
     const url = `https://wa.me/${CFG.WHATSAPP_NUMBER}?text=${encodeURIComponent(text)}`;
     window.open(url, '_blank');
+    pushOrder({
+      id: 'WA-' + String(Date.now()).slice(-5),
+      total: t.total, qty: t.totalQty,
+      restaurant: cartRestaurantName, status: 'отправлен в WhatsApp',
+      date: new Date().toLocaleString('ru-RU')
+    });
     clearCart(true);
   }
 
@@ -477,10 +499,373 @@
     applyTheme(!document.documentElement.classList.contains('dark'));
   }
 
+  // ---------- Toast ----------
+  let toastTimer = null;
+  function toast(msg) {
+    const el = qs('mToast');
+    if (!el) return;
+    el.textContent = msg;
+    el.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove('show'), 2300);
+  }
+
+  // ---------- Favorites ----------
+  let favorites = [];
+
+  function loadFavorites() {
+    try {
+      const raw = localStorage.getItem(CFG.STORAGE_KEYS.favorites);
+      const data = raw ? JSON.parse(raw) : [];
+      favorites = Array.isArray(data) ? data : [];
+    } catch (e) { favorites = []; }
+  }
+
+  function saveFavorites() {
+    try { localStorage.setItem(CFG.STORAGE_KEYS.favorites, JSON.stringify(favorites)); } catch (e) { /* ignore */ }
+  }
+
+  function isFav(key) { return favorites.some(f => f.key === key); }
+
+  function syncFavButtons() {
+    document.querySelectorAll('[data-fav]').forEach(btn => {
+      btn.classList.toggle('on', isFav(btn.dataset.fav));
+    });
+  }
+
+  function resolveFav(key) {
+    const p = key.split(':');
+    if (p[0] === 'rest') {
+      const r = restaurants.find(x => x.id === p[1]);
+      if (!r) return null;
+      return { key, type: 'rest', id: r.id, name: r.name, sub: r.description, price: null, image: r.image };
+    }
+    if (p[0] === 'dish') {
+      const r = restaurants.find(x => x.id === p[1]);
+      if (!r || !r.menu) return null;
+      const item = r.menu.find(m => m.id === p[2]);
+      if (!item) return null;
+      return { key, type: 'dish', id: item.id, rid: r.id, name: item.name, sub: r.name, price: item.price, image: item.image };
+    }
+    return null;
+  }
+
+  function toggleFav(key) {
+    const idx = favorites.findIndex(f => f.key === key);
+    if (idx >= 0) {
+      favorites.splice(idx, 1);
+      toast('Убрано из избранного');
+    } else {
+      const item = resolveFav(key);
+      if (!item) return;
+      favorites.push(item);
+      toast('Добавлено в избранное ❤');
+    }
+    saveFavorites();
+    syncFavButtons();
+    if (currentSheet === 'favorites') renderSheet();
+  }
+
+  function addFavToCart(key) {
+    const f = favorites.find(x => x.key === key);
+    if (!f || f.type !== 'dish') return;
+    const r = restaurants.find(x => x.id === f.rid);
+    if (!r) return;
+    addToCart(f.id, r);
+    toast('Добавлено в корзину');
+  }
+
+  function openFavRest(id) {
+    closeSheet();
+    openRestaurantMenu(id);
+  }
+
+  // ---------- Popular feed (mobile) ----------
+  const DISH_CAT_MAP = {
+    'Бургеры': ['Бургеры', 'Бургеры & Хот-доги'],
+    'Пицца': ['Пицца', 'Пицца & Хачапури'],
+    'Суши': ['Роллы & Суши'],
+    'Закуски': ['Закуски', 'Закуски & Крылья', 'Баскеты', 'Курица & Баскеты', 'Комбо', 'Твистеры'],
+    'Напитки': ['Напитки', 'Нӯшокиҳо (Напитки)', 'Добавки & Напитки', 'Кофе & Чай'],
+    'Горячее': ['UFO & Горячее', 'Ҳӯроки 1-ум (Первые)', 'Ҳӯроки 2-юм (Вторые)', 'Нон Кабоб', 'Шаурма', 'Мавсимӣ (Салаты)', 'Паста']
+  };
+
+  const FEED_SPEC = [
+    { rid: 'simin', cats: ['Бургеры', 'Бургеры & Хот-доги'] },
+    { rid: 'safar', cats: ['Пицца', 'Пицца & Хачапури'] },
+    { rid: null, cats: ['Роллы & Суши'] },
+    { rid: 'hfc', cats: ['Закуски', 'Закуски & Крылья', 'Твистеры'] },
+    { rid: 'pita', cats: ['Напитки', 'Нӯшокиҳо (Напитки)', 'Кофе & Чай'] },
+    { rid: null, cats: ['UFO & Горячее', 'Нон Кабоб', 'Шаурма', 'Ҳӯроки 1-ум (Первые)'] }
+  ];
+
+  function feedItems() {
+    const out = [];
+    const seen = {};
+    FEED_SPEC.forEach(spec => {
+      let r = spec.rid ? restaurants.find(x => x.id === spec.rid) : null;
+      const has = x => x && x.menu && x.menu.some(m => spec.cats.indexOf(m.category) !== -1);
+      if (!has(r)) r = restaurants.find(has);
+      if (!has(r)) return;
+      const item = r.menu.find(m => spec.cats.indexOf(m.category) !== -1);
+      if (!item || seen[item.id]) return;
+      seen[item.id] = true;
+      out.push({ rid: r.id, item });
+    });
+    return out;
+  }
+
+  function renderFeed() {
+    const box = qs('mFeed');
+    if (!box) return;
+    const list = feedItems();
+    box.innerHTML = list.map((o, i) => `
+      <article class="fcard anim" style="--d:${i * 60}ms">
+        <div class="fcard__media">
+          <img src="${o.item.image}" alt="${o.item.name}" loading="lazy">
+          <button class="fav" data-fav="dish:${o.rid}:${o.item.id}" aria-label="В избранное">
+            <img src="img/st-heart.svg" alt="">
+          </button>
+        </div>
+        <div class="fcard__body">
+          <h4>${o.item.name}</h4>
+          <p>${o.item.description}</p>
+          <div class="fcard__row">
+            <span class="fcard__price">${o.item.price}<i>${CFG.CURRENCY}</i></span>
+            <button class="fadd" data-feed="${o.rid}:${o.item.id}" aria-label="Добавить в корзину">+</button>
+          </div>
+        </div>
+      </article>`).join('');
+    syncFavButtons();
+  }
+
+  function filterDishCat(cat, btn) {
+    const already = btn.classList.contains('active');
+    document.querySelectorAll('.mcat').forEach(b => b.classList.remove('active'));
+    document.querySelectorAll('.rest-cat-btn').forEach(b => b.classList.remove('active'));
+    if (already) {
+      dishFilterCats = null;
+      toast('Показаны все заведения');
+    } else {
+      dishFilterCats = DISH_CAT_MAP[cat] || [cat];
+      btn.classList.add('active');
+    }
+    activeRestCat = 'all';
+    renderRestaurants('all');
+    if (!dishFilterCats) toast('Показаны все заведения');
+    else toast('Заведения с блюдами «' + cat + '»');
+    scrollToEl(qs('restaurantsGrid'), 60);
+  }
+
+  // ---------- Orders ----------
+  function loadOrders() {
+    try {
+      const raw = localStorage.getItem(CFG.STORAGE_KEYS.orders);
+      const data = raw ? JSON.parse(raw) : [];
+      return Array.isArray(data) ? data : [];
+    } catch (e) { return []; }
+  }
+
+  function pushOrder(order) {
+    try {
+      const list = loadOrders();
+      list.unshift(order);
+      localStorage.setItem(CFG.STORAGE_KEYS.orders, JSON.stringify(list.slice(0, 30)));
+    } catch (e) { /* ignore */ }
+  }
+
+  // ---------- Mobile chrome ----------
+  function setNav(name) {
+    lastNav = name;
+    markNav(name);
+  }
+
+  function markNav(name) {
+    document.querySelectorAll('.bnav__item').forEach(b => b.classList.toggle('active', b.dataset.nav === name));
+  }
+
+  function scrollToEl(el, delay) {
+    if (!el) return;
+    setTimeout(() => el.scrollIntoView({ behavior: 'smooth', block: 'start' }), delay || 0);
+  }
+
+  function mScrollTo(id) { scrollToEl(qs(id), 40); }
+
+  function mGoHome() {
+    closeDrawer();
+    setNav('home');
+    showRestaurantsView();
+  }
+
+  function mGoCatalog() {
+    closeDrawer();
+    setNav('catalog');
+    showRestaurantsView();
+    scrollToEl(qs('restaurantsGrid'), 80);
+  }
+
+  function mNavHome(btn) { setNav(btn ? btn.dataset.nav : 'home'); mGoHome(); }
+  function mNavCatalog(btn) { setNav(btn ? btn.dataset.nav : 'catalog'); mGoCatalog(); }
+
+  function toggleDrawer() {
+    const open = !qs('mDrawer').classList.contains('open');
+    if (open) {
+      closeSheet();
+      if (qs('cartSidebar').classList.contains('open')) toggleCartSidebar();
+    }
+    qs('mDrawer').classList.toggle('open', open);
+    qs('mOverlay').classList.toggle('open', open);
+    document.body.style.overflow = open ? 'hidden' : '';
+  }
+
+  function closeDrawer() {
+    const d = qs('mDrawer');
+    if (!d) return;
+    d.classList.remove('open');
+    if (!qs('mSheet').classList.contains('open') && !qs('cartSidebar').classList.contains('open')) {
+      qs('mOverlay').classList.remove('open');
+      document.body.style.overflow = '';
+    }
+  }
+
+  function toggleMSearch() {
+    const bar = qs('mSearchBar');
+    if (bar.classList.contains('open')) closeMSearch();
+    else { bar.classList.add('open'); qs('mSearchInput').focus(); }
+  }
+
+  function closeMSearch() {
+    const bar = qs('mSearchBar');
+    bar.classList.remove('open');
+    qs('mSearchInput').value = '';
+    mHandleSearch();
+  }
+
+  function mHandleSearch() {
+    qs('searchInput').value = qs('mSearchInput').value;
+    handleSearch();
+  }
+
+  function toggleLocMenu() { qs('mLocMenu').classList.toggle('open'); }
+
+  function pickCity(city) {
+    qs('mLocMenu').classList.remove('open');
+    if (city === 'Пенджикент') {
+      qs('mLocCity').textContent = city;
+      toast('Город: Пенджикент');
+    } else {
+      toast('Мы пока доставляем только по Пенджикенту');
+    }
+  }
+
+  function applyPromoFromDrawer() {
+    closeDrawer();
+    if (!qs('cartSidebar').classList.contains('open')) toggleCartSidebar();
+    qs('promoCodeInput').value = 'SALE10';
+    applyPromoCode();
+  }
+
+  // ---------- Bottom sheet ----------
+  let currentSheet = null;
+  let lastNav = 'home';
+
+  function openSheet(type, btn) {
+    closeDrawer();
+    if (qs('cartSidebar').classList.contains('open')) toggleCartSidebar();
+    currentSheet = type;
+    qs('sheetTitle').textContent = { favorites: 'Избранное', orders: 'Мои заказы', profile: 'Профиль' }[type] || '';
+    renderSheet();
+    qs('mSheet').classList.add('open');
+    qs('mOverlay').classList.add('open');
+    document.body.style.overflow = 'hidden';
+    if (btn) markNav(btn.dataset.nav);
+  }
+
+  function closeSheet() {
+    const s = qs('mSheet');
+    if (!s || !s.classList.contains('open')) return;
+    s.classList.remove('open');
+    currentSheet = null;
+    if (!qs('mDrawer').classList.contains('open') && !qs('cartSidebar').classList.contains('open')) {
+      qs('mOverlay').classList.remove('open');
+      document.body.style.overflow = '';
+    }
+    markNav(lastNav);
+  }
+
+  function renderSheet() {
+    const body = qs('sheetBody');
+
+    if (currentSheet === 'favorites') {
+      if (!favorites.length) {
+        body.innerHTML = '<div class="s-empty"><b>В избранном пока пусто</b>' +
+          'Нажмите на сердечко у блюда или заведения — оно появится здесь.' +
+          '<br><button class="sbtn" onclick="closeSheet(); mGoCatalog()">Перейти в каталог</button></div>';
+        return;
+      }
+      body.innerHTML = favorites.map(f => `
+        <div class="srow">
+          <img class="srow__img" src="${f.image}" alt="">
+          <div class="srow__info">
+            <h5>${f.name}</h5>
+            <span>${f.price ? f.price + ' ' + CFG.CURRENCY : 'Заведение'}</span>
+            <em>${f.sub || ''}</em>
+          </div>
+          <div class="srow__act">
+            ${f.type === 'dish'
+              ? `<button class="sbtn" onclick="addFavToCart('${f.key}')">+ В корзину</button>`
+              : `<button class="sbtn" onclick="openFavRest('${f.id}')">Меню</button>`}
+            <button class="sbtn ghost" onclick="toggleFav('${f.key}')">Убрать</button>
+          </div>
+        </div>`).join('') +
+        '<button class="sbtn ghost" onclick="closeSheet(); mGoCatalog()">Перейти в каталог</button>';
+      return;
+    }
+
+    if (currentSheet === 'orders') {
+      const orders = loadOrders();
+      if (!orders.length) {
+        body.innerHTML = '<div class="s-empty"><b>Заказов пока нет</b>' +
+          'Оформите первый заказ — он появится здесь со статусом.' +
+          '<br><button class="sbtn" onclick="closeSheet(); mGoCatalog()">Выбрать заведение</button></div>';
+        return;
+      }
+      body.innerHTML = orders.map(o => `
+        <div class="srow">
+          <div class="srow__info">
+            <h5>Заказ №${o.id}</h5>
+            <span>${o.total} ${CFG.CURRENCY} · ${o.qty} поз.</span>
+            <em>${o.restaurant || ''} · ${o.date} · ${o.status}</em>
+          </div>
+        </div>`).join('');
+      return;
+    }
+
+    if (currentSheet === 'profile') {
+      body.innerHTML = `
+        <div class="pcard">
+          <div class="pcard__top">
+            <div class="pcard__ava"><img src="img/st-user.svg" alt=""></div>
+            <div><h4>Гость</h4><span>Пенджикент · доставка от 30 мин</span></div>
+          </div>
+          <div class="pcard__row"><span>Избранное</span><b>${favorites.length}</b></div>
+          <div class="pcard__row"><span>Заказов</span><b>${loadOrders().length}</b></div>
+          <div class="pcard__row"><span>Промокод</span><b class="yl">SALE10 — минус 10%</b></div>
+          <div class="pcard__row"><span>Доставка</span><b>5 смн · от 100 смн бесплатно</b></div>
+        </div>
+        <button class="sbtn" onclick="applyPromoFromDrawer()">Применить промокод SALE10</button>
+        <button class="sbtn ghost" onclick="toggleCartSidebar()">Открыть корзину</button>
+        <button class="sbtn ghost" onclick="toggleDarkMode()">Сменить тему</button>
+        <a class="sbtn ghost" href="admin/">Открыть админку</a>`;
+    }
+  }
+
+
   // ---------- Events ----------
   function bindEvents() {
     // Restaurant cards: click + keyboard.
     qs('restaurantsGrid').addEventListener('click', e => {
+      if (e.target.closest('[data-fav]')) return;
       const card = e.target.closest('[data-restaurant]');
       if (card) openRestaurantMenu(card.dataset.restaurant);
     });
@@ -512,12 +897,24 @@
       qs(id).addEventListener('input', () => qs(id).classList.remove('field--error'));
     });
 
-    // Bottom navigation active state.
-    document.querySelectorAll('.bnav__item').forEach(btn => {
-      btn.addEventListener('click', () => {
-        document.querySelectorAll('.bnav__item').forEach(b => b.classList.remove('active'));
-        btn.classList.add('active');
-      });
+    // Mobile: favorites (hearts) and "add to cart" from the popular feed.
+    document.addEventListener('click', e => {
+      const favBtn = e.target.closest('[data-fav]');
+      if (favBtn) { e.preventDefault(); toggleFav(favBtn.dataset.fav); return; }
+      const addBtn = e.target.closest('[data-feed]');
+      if (addBtn) {
+        const parts = addBtn.dataset.feed.split(':');
+        const rest = restaurants.find(r => r.id === parts[0]);
+        if (rest) { addToCart(parts[1], rest); toast('Добавлено в корзину'); }
+      }
+    });
+
+    // Close the city dropdown on any outside click.
+    document.addEventListener('click', e => {
+      const menu = qs('mLocMenu');
+      if (menu && menu.classList.contains('open') && !e.target.closest('.mloc__wrap')) {
+        menu.classList.remove('open');
+      }
     });
 
     // Anchor links inside the header should not leave a stale hash behind.
@@ -528,7 +925,11 @@
     });
 
     document.addEventListener('keydown', e => {
-      if (e.key === 'Escape' && qs('cartSidebar').classList.contains('open')) toggleCartSidebar();
+      if (e.key !== 'Escape') return;
+      if (qs('mLocMenu') && qs('mLocMenu').classList.contains('open')) qs('mLocMenu').classList.remove('open');
+      if (qs('mSheet').classList.contains('open')) { closeSheet(); return; }
+      if (qs('mDrawer').classList.contains('open')) { closeDrawer(); return; }
+      if (qs('cartSidebar').classList.contains('open')) toggleCartSidebar();
     });
 
     // Expose handlers used by inline attributes in index.html.
@@ -544,6 +945,27 @@
     window.applyPromoCode = applyPromoCode;
     window.checkoutWhatsApp = checkoutWhatsApp;
     window.toggleDarkMode = toggleDarkMode;
+    // Mobile app
+    window.mGoHome = mGoHome;
+    window.mGoCatalog = mGoCatalog;
+    window.mNavHome = mNavHome;
+    window.mNavCatalog = mNavCatalog;
+    window.mScrollTo = mScrollTo;
+    window.toggleDrawer = toggleDrawer;
+    window.closeDrawer = closeDrawer;
+    window.toggleMSearch = toggleMSearch;
+    window.closeMSearch = closeMSearch;
+    window.mHandleSearch = mHandleSearch;
+    window.toggleLocMenu = toggleLocMenu;
+    window.pickCity = pickCity;
+    window.filterDishCat = filterDishCat;
+    window.openSheet = openSheet;
+    window.closeSheet = closeSheet;
+    window.toggleFav = toggleFav;
+    window.addFavToCart = addFavToCart;
+    window.openFavRest = openFavRest;
+    window.applyPromoFromDrawer = applyPromoFromDrawer;
+    window.toast = toast;
   }
 
   // ---------- API bootstrap (optional) ----------
@@ -572,7 +994,9 @@
 
     bindEvents();
     loadCart();
+    loadFavorites();
     renderRestaurants('all');
+    renderFeed();
     updateCartUI();
     initFromAPI();
   });
